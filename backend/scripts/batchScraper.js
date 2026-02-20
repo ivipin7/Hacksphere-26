@@ -56,6 +56,15 @@ const MANDATORY_FIELDS = [
   'importer_details',     // If imported (only for imported goods)
 ];
 
+// Extended fields for better compliance tracking
+const EXTENDED_FIELDS = [
+  'fssai_license',        // FSSAI license (for food products)
+  'batch_number',         // Batch/lot number
+  'manufacturer_address', // Complete manufacturer address
+  'phone',                // Phone number
+  'email',                // Email address
+];
+
 // ============================================================================
 // REGEX PATTERNS FOR FIELD EXTRACTION (Enhanced from Python script)
 // ============================================================================
@@ -144,19 +153,30 @@ function computeCompliance(ocrText, description, productName = '') {
 }
 
 /**
- * Simple OCR using Tesseract.js (if available)
+ * Enhanced OCR using Tesseract.js with confidence scores
  */
-async function ocrImage(imageUrl) {
-  if (!tesseract || !imageUrl) return '';
+async function ocrImage(imageUrl, includeConfidence = false) {
+  if (!tesseract || !imageUrl) return includeConfidence ? { text: '', confidence: 0 } : '';
   
   try {
     console.log(`      🔍 OCR: ${imageUrl.substring(0, 50)}...`);
-    const { data: { text } } = await tesseract.recognize(imageUrl, 'eng+hin', {
-      logger: () => {} // Suppress logs
+    const { data } = await tesseract.recognize(imageUrl, 'eng+hin', {
+      logger: () => {}, // Suppress logs
+      // Improve OCR accuracy
+      tessedit_pageseg_mode: tesseract.PSM.AUTO,
+      tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,@:/-+()# ',
     });
-    return text || '';
+    
+    if (includeConfidence) {
+      return {
+        text: data.text || '',
+        confidence: data.confidence || 0,
+      };
+    }
+    return data.text || '';
   } catch (e) {
-    return '';
+    console.log(`      ⚠️ OCR failed: ${e.message.substring(0, 30)}`);
+    return includeConfidence ? { text: '', confidence: 0 } : '';
   }
 }
 
@@ -348,18 +368,27 @@ async function scrapeAmazonIndia(query = 'packaged biscuits', maxItems = 30, pin
           if (qtyMatch) extracted.net_quantity = qtyMatch[1];
         }
         
-        // OCR first 2-3 images (where labels are likely visible)
+        // OCR first 3-4 images (front, back, sides where Legal Metrology info is)
         // Only OCR actual product images from Amazon CDN (images/I/)
         let ocrText = '';
+        let ocrConfidenceScores = [];
         if (tesseract && imageUrls.length > 0) {
           const productImages = imageUrls.filter(url => url.includes('images/I/') && !url.includes('G/31'));
-          for (const imgUrl of productImages.slice(0, 2)) {
+          console.log(`      📸 Processing ${Math.min(productImages.length, 4)} images for OCR...`);
+          for (const imgUrl of productImages.slice(0, 4)) {
             try {
-              const text = await ocrImage(imgUrl);
-              if (text) ocrText += ' ' + text;
+              const result = await ocrImage(imgUrl, true);
+              if (result.text && result.text.length > 10) {
+                ocrText += ' ' + result.text;
+                ocrConfidenceScores.push(result.confidence);
+                console.log(`      ✓ OCR confidence: ${Math.round(result.confidence)}%`);
+              }
             } catch (e) {}
           }
         }
+        const avgOcrConfidence = ocrConfidenceScores.length > 0 
+          ? Math.round(ocrConfidenceScores.reduce((a, b) => a + b, 0) / ocrConfidenceScores.length)
+          : 0;
         
         // Compute compliance
         const compliance = computeCompliance(ocrText, fullText, title);
@@ -385,8 +414,13 @@ async function scrapeAmazonIndia(query = 'packaged biscuits', maxItems = 30, pin
           dateOfManufacture: extracted.manufacture_date || '',
           expiryDate: extracted.best_before || '',
           fssaiLicense: extracted.fssai_license || '',
-          consumerCare: extracted.consumer_care || '',
+          batchNumber: extracted.batch_number || '',
+          consumerCare: extracted.consumer_care || extracted.phone || extracted.email || '',
+          manufacturerAddress: extracted.manufacturer_address || '',
           importerDetails: extracted.importer_details || '',
+          // OCR metadata
+          ocrConfidence: avgOcrConfidence,
+          ocrProcessedImages: ocrConfidenceScores.length,
           // Compliance results
           complianceScore: compliance.complianceScore,
           status: compliance.status,
