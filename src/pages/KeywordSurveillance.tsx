@@ -8,7 +8,7 @@ import { productsApi, scraperApi, Product as ApiProduct } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 
 // Available platforms for scraping
-const PLATFORMS = ['Amazon', 'Flipkart', 'Zepto'] as const;
+const PLATFORMS = ['Amazon', 'Flipkart', 'Zepto', 'BigBasket', 'Blinkit', 'Swiggy', 'Nykaa'] as const;
 type Platform = typeof PLATFORMS[number];
 
 // Adapter to convert API product to frontend Product type
@@ -25,7 +25,8 @@ const adaptProduct = (p: ApiProduct): Product => {
     id: p._id,
     name: p.name,
     image: p.image,
-    platform: p.platform as "Amazon" | "Flipkart" | "Zepto",
+    platform: p.platform as Platform,
+    platformUrl: p.platformUrl,
     price: p.price,
     complianceScore: p.complianceScore,
     status: p.status as "compliant" | "non-compliant" | "warning",
@@ -34,6 +35,11 @@ const adaptProduct = (p: ApiProduct): Product => {
     manufacturer: p.manufacturer || '',
     countryOfOrigin: p.countryOfOrigin || '',
     dateOfManufacture: p.dateOfManufacture || '',
+    expiryDate: p.expiryDate || '',
+    fssaiLicense: p.fssaiLicense || '',
+    customerCare: p.customerCare || '',
+    packerDetails: p.packerDetails || '',
+    importerDetails: p.importerDetails || '',
     violations,
   };
 };
@@ -47,6 +53,7 @@ export default function KeywordSurveillance() {
   const [scanStatus, setScanStatus] = useState<string>("");
   const [scanId, setScanId] = useState<string | null>(null);
   const [selectedPlatforms, setSelectedPlatforms] = useState<Platform[]>(['Amazon', 'Flipkart', 'Zepto']);
+  const [scanSource, setScanSource] = useState<'database' | 'live'>('database');
 
   const togglePlatform = (platform: Platform) => {
     setSelectedPlatforms(prev => 
@@ -60,24 +67,70 @@ export default function KeywordSurveillance() {
   useEffect(() => {
     if (!scanId || !isSearching) return;
     
+    let pollCount = 0;
+    const MAX_POLLS = 40; // Max 60 seconds (40 * 1.5s)
+    
     const pollInterval = setInterval(async () => {
+      pollCount++;
+      
+      // Stop polling if exceeded timeout
+      if (pollCount > MAX_POLLS) {
+        clearInterval(pollInterval);
+        setScanStatus("Scraping timed out - try a simpler keyword");
+        setIsSearching(false);
+        setHasSearched(true);
+        setScanId(null);
+        
+        // Try fetching whatever was found
+        try {
+          const searchResults = await productsApi.search(query);
+          if (searchResults && searchResults.length > 0) {
+            setResults(searchResults.map(adaptProduct));
+          }
+        } catch (e) {}
+        return;
+      }
+      
       try {
         const status = await scraperApi.getScanStatus(scanId);
-        setScanStatus(`Found ${status.productsProcessed || 0} products...`);
+        const processedCount = status.productsProcessed || 0;
+        
+        if (status.status === 'running') {
+          setScanStatus(`Scraping... ${processedCount} products found (${pollCount * 1.5}s)`);
+        }
         
         if (status.status === 'completed' || status.status === 'failed') {
           clearInterval(pollInterval);
           
-          // Fetch results
-          const searchResults = await productsApi.search(query);
-          if (searchResults && searchResults.length > 0) {
-            setResults(searchResults.map(adaptProduct));
+          if (status.errorMessage) {
+            setScanStatus(status.errorMessage);
+          }
+          
+          // Use products from scan response (they're already associated with this scan)
+          if (status.products && status.products.length > 0) {
+            setResults(status.products.map(adaptProduct));
+            setScanStatus(`Found ${status.products.length} products`);
+          } else {
+            // Fallback: try searching by keyword
+            try {
+              const searchResults = await productsApi.search(query);
+              if (searchResults && searchResults.length > 0) {
+                setResults(searchResults.map(adaptProduct));
+                setScanStatus(`Found ${searchResults.length} products`);
+              } else {
+                setScanStatus(status.errorMessage || "No products found");
+              }
+            } catch (e) {
+              setScanStatus(status.errorMessage || "No products found");
+            }
           }
           
           setIsSearching(false);
           setHasSearched(true);
           setScanId(null);
-          setScanStatus("");
+          
+          // Clear status after 3s
+          setTimeout(() => setScanStatus(""), 3000);
         }
       } catch (error) {
         console.error("Poll error:", error);
@@ -101,6 +154,7 @@ export default function KeywordSurveillance() {
       if (response.source === 'database' && response.products) {
         // Instant results from database cache
         console.log(`📦 Got ${response.products.length} products from database`);
+        setScanSource('database');
         setScanStatus(`Found ${response.products.length} cached products`);
         
         // Slight delay for UX
@@ -114,6 +168,7 @@ export default function KeywordSurveillance() {
       } else if (response.scanId) {
         // Live scraping started - need to poll
         setScanId(response.scanId);
+        setScanSource('live');
         setScanStatus(`Live scraping ${selectedPlatforms.join(', ')}...`);
       } else {
         throw new Error('Unexpected response');
@@ -299,9 +354,11 @@ export default function KeywordSurveillance() {
                 <span className="text-primary font-medium">{query}</span>"
               </p>
             </div>
-            <span className="text-[10px] font-mono text-muted-foreground tracking-wider">
-              AI CONFIDENCE: 94.7%
-            </span>
+            {results.length > 0 && (
+              <span className="text-[10px] font-mono text-muted-foreground tracking-wider">
+                {scanSource === 'database' ? '⚡ CACHED' : '🔴 LIVE'} • AVG: {Math.round(results.reduce((sum, p) => sum + (p.complianceScore || 0), 0) / results.length)}%
+              </span>
+            )}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             {results.map((product, i) => (

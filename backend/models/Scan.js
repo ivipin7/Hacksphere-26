@@ -13,7 +13,7 @@ const scanSchema = new mongoose.Schema({
   },
   platforms: [{
     type: String,
-    enum: ['Amazon', 'Flipkart', 'Zepto', 'BigBasket', 'Blinkit', 'Meesho', 'Swiggy', 'Other']
+    enum: ['Amazon', 'Flipkart', 'Zepto', 'BigBasket', 'Blinkit', 'Meesho', 'Swiggy', 'Nykaa', 'Other']
   }],
   productsFound: {
     type: Number,

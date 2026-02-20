@@ -17,9 +17,10 @@ const FIELD_WEIGHTS = {
   manufacturer: 15,
   countryOfOrigin: 15,
   dateOfManufacture: 10,
+  expiryDate: 10,       // Required for food products
   customerCare: 5,
   importerDetails: 5,
-  fssaiLicense: 5  // Only for food products
+  fssaiLicense: 5       // Required for food products
 };
 
 // Validation patterns
@@ -192,12 +193,24 @@ function checkCompliance(product) {
   // FSSAI check for food products (detected by keywords)
   const isFoodProduct = detectFoodProduct(product.name);
   if (isFoodProduct) {
+    // FSSAI License is mandatory for food products
     const fssaiValidation = validateField('fssaiLicense', product.fssaiLicense);
     if (!fssaiValidation.isValid) {
       score -= FIELD_WEIGHTS.fssaiLicense;
       violations.push({
         field: formatFieldName('fssaiLicense'),
         description: 'FSSAI License is required for food products',
+        severity: 'critical'
+      });
+    }
+    
+    // Expiry Date is mandatory for food products per FSSAI regulations
+    const expiryValidation = validateField('expiryDate', product.expiryDate);
+    if (!expiryValidation.isValid) {
+      score -= 10; // Weight for expiry date
+      violations.push({
+        field: 'Expiry Date',
+        description: 'Expiry Date is required for food products per FSSAI',
         severity: 'critical'
       });
     }
@@ -231,15 +244,30 @@ function detectFoodProduct(productName) {
   if (!productName) return false;
   
   const foodKeywords = [
+    // Product types
     'biscuit', 'cookie', 'chocolate', 'snack', 'chips', 'namkeen',
-    'juice', 'drink', 'beverage', 'tea', 'coffee',
-    'rice', 'wheat', 'flour', 'atta', 'dal', 'pulse',
-    'oil', 'ghee', 'butter', 'milk', 'dairy',
-    'sauce', 'ketchup', 'pickle', 'jam', 'honey',
-    'spice', 'masala', 'salt', 'sugar',
-    'noodles', 'pasta', 'cereal', 'oats',
-    'candy', 'sweet', 'mithai',
-    'food', 'edible', 'consumable'
+    'juice', 'drink', 'beverage', 'tea', 'coffee', 'water', 'soda', 'cola',
+    'rice', 'wheat', 'flour', 'atta', 'dal', 'pulse', 'grain',
+    'oil', 'ghee', 'butter', 'milk', 'dairy', 'cheese', 'yogurt', 'curd', 'paneer',
+    'sauce', 'ketchup', 'pickle', 'jam', 'honey', 'chutney',
+    'spice', 'masala', 'salt', 'sugar', 'seasoning',
+    'noodles', 'pasta', 'cereal', 'oats', 'muesli',
+    'candy', 'sweet', 'mithai', 'halwa', 'ladoo',
+    'bread', 'cake', 'pastry', 'bakery',
+    'fruit', 'vegetable', 'meat', 'chicken', 'fish', 'egg', 'protein',
+    'food', 'edible', 'consumable', 'eatable',
+    'soup', 'broth', 'stock', 'curry',
+    'ice cream', 'kulfi', 'frozen',
+    
+    // Brand names (common food brands)
+    'nestle', 'britannia', 'parle', 'amul', 'haldiram', 'bikaji',
+    'maggi', 'kitkat', 'oreo', 'cadbury', 'dairy milk', 'bournvita',
+    'mtr', 'catch', 'everest', 'mdh', 'tata', 'red label',
+    'tropicana', 'real', 'frooti', 'maaza', 'slice', 'minute maid',
+    'lays', 'kurkure', 'bingo', 'pringles', 'doritos',
+    'good day', 'marie', 'bourbon', 'hide and seek', 'sunfeast',
+    'aashirvaad', 'fortune', 'saffola', 'sundrop',
+    'mother dairy', 'verka', 'nandini', 'milma'
   ];
   
   const lowerName = productName.toLowerCase();

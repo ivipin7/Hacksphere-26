@@ -2,7 +2,8 @@ export interface Product {
   id: string;
   name: string;
   image: string;
-  platform: "Amazon" | "Flipkart" | "Zepto";
+  platform: "Amazon" | "Flipkart" | "Zepto" | "BigBasket" | "Blinkit" | "Swiggy" | "Nykaa";
+  platformUrl?: string;
   price: string;
   complianceScore: number;
   status: "compliant" | "non-compliant" | "warning";
@@ -11,6 +12,11 @@ export interface Product {
   manufacturer: string;
   countryOfOrigin: string;
   dateOfManufacture: string;
+  expiryDate?: string;
+  fssaiLicense?: string;
+  customerCare?: string;
+  packerDetails?: string;
+  importerDetails?: string;
   violations: string[];
 }
 

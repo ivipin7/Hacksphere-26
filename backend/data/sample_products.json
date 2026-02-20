@@ -1,0 +1,36 @@
+[
+  {
+    "name": "Britannia Good Day Cashew Cookies 200g",
+    "platform": "Amazon",
+    "platformUrl": "https://www.amazon.in/dp/B00QOXEKXA",
+    "image": "https://m.media-amazon.com/images/I/71zTGI0xIML.jpg",
+    "price": "₹40",
+    "mrp": "₹45",
+    "netQuantity": "200g",
+    "manufacturer": "Britannia Industries Ltd",
+    "countryOfOrigin": "India",
+    "dateOfManufacture": "Feb 2026",
+    "expiryDate": "Aug 2026",
+    "fssaiLicense": "10013022001234",
+    "packerDetails": "Britannia Industries, Mumbai",
+    "customerCare": "1800-425-5858",
+    "importerDetails": ""
+  },
+  {
+    "name": "Amul Butter 500g",
+    "platform": "BigBasket",
+    "platformUrl": "",
+    "image": "",
+    "price": "₹270",
+    "mrp": "₹275",
+    "netQuantity": "500g",
+    "manufacturer": "Gujarat Cooperative Milk Marketing Federation",
+    "countryOfOrigin": "India",
+    "dateOfManufacture": "",
+    "expiryDate": "",
+    "fssaiLicense": "10012021000001",
+    "packerDetails": "",
+    "customerCare": "",
+    "importerDetails": ""
+  }
+]

@@ -1,4 +1,11 @@
 const mongoose = require('mongoose');
+const crypto = require('crypto');
+
+// Generate unique product ID from platform + name or URL
+function generateProductId(platform, name, url = '') {
+  const source = url || `${platform}-${name}`;
+  return crypto.createHash('md5').update(source.toLowerCase()).digest('hex').substring(0, 16);
+}
 
 const violationSchema = new mongoose.Schema({
   field: {
@@ -17,6 +24,12 @@ const violationSchema = new mongoose.Schema({
 }, { _id: false });
 
 const productSchema = new mongoose.Schema({
+  productId: {
+    type: String,
+    unique: true,
+    index: true,
+    sparse: true
+  },
   name: {
     type: String,
     required: [true, 'Product name is required'],
@@ -29,7 +42,7 @@ const productSchema = new mongoose.Schema({
   },
   platform: {
     type: String,
-    enum: ['Amazon', 'Flipkart', 'Zepto', 'BigBasket', 'Blinkit', 'Meesho', 'Swiggy', 'Other'],
+    enum: ['Amazon', 'Flipkart', 'Zepto', 'BigBasket', 'Blinkit', 'Meesho', 'Swiggy', 'Nykaa', 'Other'],
     required: true
   },
   platformUrl: {
@@ -117,11 +130,31 @@ const productSchema = new mongoose.Schema({
   // Timestamps
   scannedAt: {
     type: Date,
-    default: Date.now
+    default: Date.now,
+    index: true
   },
   lastUpdated: {
     type: Date,
     default: Date.now
+  },
+  // TTL (Time-to-Live) - for tracking stale data
+  expiresAt: {
+    type: Date,
+    index: true,
+    default: function() {
+      return new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days from now
+    }
+  },
+  // Track scraping method
+  scrapedMethod: {
+    type: String,
+    enum: ['live', 'batch', 'imported'],
+    default: 'batch'
+  },
+  // Freshness flag
+  isStale: {
+    type: Boolean,
+    default: false
   }
 }, {
   timestamps: true
@@ -137,4 +170,41 @@ productSchema.index({
 // Index for filtering
 productSchema.index({ status: 1, platform: 1, complianceScore: 1 });
 
-module.exports = mongoose.model('Product', productSchema);
+// Pre-save hook to generate productId and manage freshness
+productSchema.pre('save', function(next) {
+  if (!this.productId) {
+    this.productId = generateProductId(this.platform, this.name, this.platformUrl);
+  }
+  
+  // Update lastUpdated on every save
+  this.lastUpdated = new Date();
+  
+  // Reset expiresAt on update (7 days from now)
+  if (!this.isNew) {
+    this.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    this.isStale = false;
+  }
+  
+  next();
+});
+
+// Static method: Check if product data is stale (older than threshold days)
+productSchema.statics.isProductStale = function(scannedAt, thresholdDays = 7) {
+  const now = new Date();
+  const staleDate = new Date(scannedAt.getTime() + thresholdDays * 24 * 60 * 60 * 1000);
+  return now > staleDate;
+};
+
+// Static method: Get fresh products only (not stale)
+productSchema.statics.findFresh = function(query = {}, thresholdDays = 7) {
+  const freshDate = new Date(Date.now() - thresholdDays * 24 * 60 * 60 * 1000);
+  return this.find({
+    ...query,
+    scannedAt: { $gt: freshDate }
+  });
+};
+
+const Product = mongoose.model('Product', productSchema);
+Product.generateProductId = generateProductId;
+
+module.exports = Product;

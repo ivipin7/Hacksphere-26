@@ -28,6 +28,7 @@
     "multer": "^1.4.5-lts.1",
     "playwright": "^1.58.2",
     "puppeteer-core": "^24.37.5",
+    "string-similarity": "^4.0.4",
     "tesseract.js": "^5.0.4"
   },
   "devDependencies": {

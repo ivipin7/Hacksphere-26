@@ -8,7 +8,9 @@ import Dashboard from "./pages/Dashboard";
 import KeywordSurveillance from "./pages/KeywordSurveillance";
 import Violations from "./pages/Violations";
 import Analytics from "./pages/Analytics";
-import ComingSoon from "./pages/ComingSoon";
+import History from "./pages/History";
+import Reports from "./pages/Reports";
+import Settings from "./pages/Settings";
 import NotFound from "./pages/NotFound";
 import Login from "./pages/Login";
 
@@ -33,11 +35,11 @@ const App = () => (
             <Route path="/" element={<Dashboard />} />
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/surveillance" element={<KeywordSurveillance />} />
-            <Route path="/live" element={<ComingSoon title="Live Monitoring" />} />
+            <Route path="/history" element={<History />} />
             <Route path="/violations" element={<Violations />} />
             <Route path="/analytics" element={<Analytics />} />
-            <Route path="/reports" element={<ComingSoon title="Reports" />} />
-            <Route path="/settings" element={<ComingSoon title="Settings" />} />
+            <Route path="/reports" element={<Reports />} />
+            <Route path="/settings" element={<Settings />} />
           </Route>
           <Route path="*" element={<NotFound />} />
         </Routes>

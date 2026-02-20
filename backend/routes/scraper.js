@@ -2,10 +2,95 @@ const express = require('express');
 const router = express.Router();
 const Scan = require('../models/Scan');
 const Product = require('../models/Product');
+const ProductHistory = require('../models/ProductHistory');
 const { protect, optionalAuth } = require('../middleware/auth');
 const { processProductImage } = require('../services/ocr');
 const { checkCompliance } = require('../services/complianceEngine');
-const { scrapeProducts } = require('../services/scraper');
+const stringSimilarity = require('string-similarity');
+
+// Use batch scraper functions (proven to work)
+const { 
+  scrapeAmazonIndia, 
+  scrapeFlipkart, 
+  scrapeBigBasket, 
+  scrapeBlinkit,
+  scrapeSwiggyInstamart,
+  scrapeNykaa,
+  scrapeZepto
+} = require('../scripts/batchScraper');
+
+// ============================================================================
+// FUZZY SEARCH HELPER - Finds close matches even with typos
+// ============================================================================
+const FRESHNESS_THRESHOLD_DAYS = 7; // Products older than this are "stale"
+
+// Tokenize product name into meaningful words (3+ chars)
+function tokenizeName(name) {
+  return name.toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')  // Remove special chars
+    .split(/\s+/)
+    .filter(word => word.length >= 3);  // Only words 3+ chars
+}
+
+// Check if any word in product name matches keyword (with typo tolerance)
+function getWordSimilarity(keyword, productName, threshold = 0.7) {
+  const keywordLower = keyword.toLowerCase();
+  const tokens = tokenizeName(productName);
+  
+  if (tokens.length === 0) return 0;
+  
+  // Check exact substring match first (highest priority)
+  if (productName.toLowerCase().includes(keywordLower)) {
+    return 100;
+  }
+  
+  // Find best matching word in product name
+  let bestScore = 0;
+  for (const token of tokens) {
+    const similarity = stringSimilarity.compareTwoStrings(keywordLower, token);
+    if (similarity > bestScore) {
+      bestScore = similarity;
+    }
+  }
+  
+  return bestScore >= threshold ? Math.round(bestScore * 100) : 0;
+}
+
+async function fuzzySearchProducts(keyword, platforms, threshold = 0.7) {
+  const freshDate = new Date(Date.now() - FRESHNESS_THRESHOLD_DAYS * 24 * 60 * 60 * 1000);
+  
+  // Get all fresh products from requested platforms
+  const allProducts = await Product.find({
+    platform: { $in: platforms },
+    scannedAt: { $gt: freshDate }
+  }).select('name productId platform complianceScore scannedAt status');
+  
+  if (allProducts.length === 0) {
+    return { matches: [], needsLiveScrape: true, reason: 'no_fresh_products' };
+  }
+  
+  // Check each product for fuzzy match
+  const matches = [];
+  for (const product of allProducts) {
+    const similarity = getWordSimilarity(keyword, product.name, threshold);
+    if (similarity > 0) {
+      matches.push({
+        ...product.toObject(),
+        similarity
+      });
+    }
+  }
+  
+  // Sort by similarity (best match first)
+  matches.sort((a, b) => b.similarity - a.similarity);
+  
+  return {
+    matches,
+    needsLiveScrape: matches.length === 0,
+    reason: matches.length === 0 ? 'no_matches' : null,
+    bestMatch: matches[0]?.similarity || 0
+  };
+}
 
 // @desc    Start a new scan job - checks DB first, then live scrapes if needed
 // @route   POST /api/scraper/scan
@@ -22,23 +107,110 @@ router.post('/scan', optionalAuth, async (req, res) => {
     }
 
     // Normalize platform names
-    const platformMap = { 'amazon': 'Amazon', 'flipkart': 'Flipkart', 'zepto': 'Zepto', 'meesho': 'Meesho', 'other': 'Other' };
+    const platformMap = { 
+      'amazon': 'Amazon', 
+      'flipkart': 'Flipkart', 
+      'zepto': 'Zepto', 
+      'meesho': 'Meesho',
+      'bigbasket': 'BigBasket',
+      'blinkit': 'Blinkit',
+      'swiggy': 'Swiggy',
+      'nykaa': 'Nykaa',
+      'other': 'Other' 
+    };
     const platforms = rawPlatforms.map(p => platformMap[p.toLowerCase()] || p);
 
-    // STEP 1: Check if we have existing products in DB for this keyword
+    // STEP 1: Check if we have FRESH products in DB (with fuzzy matching)
     if (!forceLive) {
+      // Try fuzzy matching first (handles typos like "brittania" → "Britannia")
+      const fuzzyResult = await fuzzySearchProducts(keyword, platforms, 0.7); // 70% threshold
+      
+      if (fuzzyResult.matches.length > 0) {
+        const bestSimilarity = fuzzyResult.bestMatch;
+        console.log(`📦 Fuzzy match found: ${fuzzyResult.matches.length} products (${bestSimilarity}% similarity)`);
+        
+        // Use fuzzy matches directly (already sorted by similarity)
+        // Take only the top matches and get their full details
+        const topMatches = fuzzyResult.matches.slice(0, limit * platforms.length);
+        const productIds = topMatches.map(m => m.productId).filter(id => id != null);
+        
+        if (productIds.length === 0) {
+          console.log('⚠️ No valid productIds found - using direct matches');
+          // Return fuzzy matches directly if no valid productIds
+          return res.status(200).json({
+            success: true,
+            data: {
+              scanId: null,
+              keyword,
+              platforms,
+              status: 'completed',
+              source: 'database',
+              productsFound: topMatches.length,
+              message: `Found ${topMatches.length} products (${bestSimilarity}% match)`,
+              products: topMatches,
+              fuzzyMatch: { similarity: bestSimilarity, staleCount: 0, isFuzzy: bestSimilarity < 100 }
+            }
+          });
+        }
+        
+        // Create a map of similarities to preserve them
+        const similarityMap = new Map(topMatches.map(m => [m.productId, m.similarity]));
+        
+        const existingProducts = await Product.find({
+          productId: { $in: productIds }
+        });
+        
+        // Add similarity back and sort by it
+        const productsWithSimilarity = existingProducts.map(p => ({
+          ...p.toObject(),
+          similarity: similarityMap.get(p.productId) || 0
+        }));
+        productsWithSimilarity.sort((a, b) => b.similarity - a.similarity);
+        
+        // Check if any products are stale and need refresh
+        const staleProducts = existingProducts.filter(p => 
+          Product.isProductStale(p.scannedAt, FRESHNESS_THRESHOLD_DAYS)
+        );
+        
+        if (staleProducts.length > 0) {
+          console.log(`⚠️ ${staleProducts.length} products are stale (>${FRESHNESS_THRESHOLD_DAYS} days old)`);
+        }
+        
+        return res.status(200).json({
+          success: true,
+          data: {
+            scanId: null,
+            keyword,
+            platforms,
+            status: 'completed',
+            source: 'database',
+            productsFound: productsWithSimilarity.length,
+            message: `Found ${productsWithSimilarity.length} products (${bestSimilarity}% match${staleProducts.length > 0 ? `, ${staleProducts.length} stale` : ''})`,
+            products: productsWithSimilarity,
+            fuzzyMatch: {
+              similarity: bestSimilarity,
+              staleCount: staleProducts.length,
+              isFuzzy: bestSimilarity < 100
+            }
+          }
+        });
+      }
+      
+      // Fallback: Try exact regex search for fresh products only
       const searchRegex = new RegExp(keyword.split(' ').join('|'), 'i');
+      const freshDate = new Date(Date.now() - FRESHNESS_THRESHOLD_DAYS * 24 * 60 * 60 * 1000);
+      
       const existingProducts = await Product.find({
         $and: [
           { name: { $regex: searchRegex } },
-          { platform: { $in: platforms } }
+          { platform: { $in: platforms } },
+          { scannedAt: { $gt: freshDate } } // Only fresh products
         ]
       }).limit(limit * platforms.length).sort({ scannedAt: -1 });
 
       if (existingProducts.length > 0) {
-        console.log(`📦 Found ${existingProducts.length} cached products for "${keyword}"`);
+        console.log(`📦 Found ${existingProducts.length} fresh cached products for "${keyword}"`);
         
-        // Return cached results immediately (no scan job needed)
         return res.status(200).json({
           success: true,
           data: {
@@ -48,11 +220,14 @@ router.post('/scan', optionalAuth, async (req, res) => {
             status: 'completed',
             source: 'database',
             productsFound: existingProducts.length,
-            message: `Found ${existingProducts.length} products in database`,
-            products: existingProducts
+            message: `Found ${existingProducts.length} fresh products in database`,
+            products: existingProducts,
+            fuzzyMatch: { similarity: 100, staleCount: 0, isFuzzy: false }
           }
         });
       }
+      
+      console.log(`⚠️ No fresh matches for "${keyword}" - triggering live scraping`);
     }
 
     // STEP 2: No cached data - create scan job for live scraping
@@ -93,11 +268,64 @@ router.post('/scan', optionalAuth, async (req, res) => {
 
 // Background function to process scan
 async function processScan(scanId, keyword, platforms, limitPerPlatform) {
+  const SCRAPE_TIMEOUT = 60000; // 60 seconds max for scraping
+  
   try {
     console.log(`\n📡 Processing scan ${scanId} for "${keyword}"...`);
+    console.log(`   Platforms: ${platforms.join(', ')}`);
+    console.log(`   Limit: ${limitPerPlatform} per platform`);
     
-    // Scrape products from e-commerce sites (REAL SCRAPING)
-    const scrapedProducts = await scrapeProducts(keyword, platforms, limitPerPlatform);
+    // Scrape products with timeout using batch scraper functions
+    let scrapedProducts = [];
+    try {
+      const scrapePromise = (async () => {
+        const allProducts = [];
+        
+        for (const platform of platforms) {
+          try {
+            let products = [];
+            
+            if (platform === 'Amazon') {
+              products = await scrapeAmazonIndia(keyword, limitPerPlatform);
+            } else if (platform === 'Flipkart') {
+              products = await scrapeFlipkart(keyword, limitPerPlatform);
+            } else if (platform === 'BigBasket') {
+              products = await scrapeBigBasket(keyword, limitPerPlatform);
+            } else if (platform === 'Blinkit') {
+              products = await scrapeBlinkit(keyword, limitPerPlatform);
+            } else if (platform === 'Swiggy') {
+              products = await scrapeSwiggyInstamart(keyword, limitPerPlatform);
+            } else if (platform === 'Nykaa') {
+              products = await scrapeNykaa(keyword, limitPerPlatform);
+            } else if (platform === 'Zepto') {
+              products = await scrapeZepto(keyword, limitPerPlatform, '110001'); // Default pincode Delhi
+            }
+            
+            allProducts.push(...products);
+            
+          } catch (err) {
+            console.error(`   ✗ ${platform} scraping failed:`, err.message);
+          }
+        }
+        
+        return allProducts;
+      })();
+      
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('Scraping timeout')), SCRAPE_TIMEOUT)
+      );
+      
+      scrapedProducts = await Promise.race([scrapePromise, timeoutPromise]);
+    } catch (timeoutErr) {
+      console.log(`⚠ Scraping timed out after ${SCRAPE_TIMEOUT/1000}s`);
+      await Scan.findByIdAndUpdate(scanId, {
+        status: 'completed',
+        completedAt: new Date(),
+        productsFound: 0,
+        errorMessage: `Scraping timed out - please try again with fewer platforms or a simpler keyword`
+      });
+      return;
+    }
     
     if (scrapedProducts.length === 0) {
       await Scan.findByIdAndUpdate(scanId, {
@@ -115,42 +343,64 @@ async function processScan(scanId, keyword, platforms, limitPerPlatform) {
     let nonCompliantCount = 0;
     let warningCount = 0;
     let totalScore = 0;
+    let savedCount = 0;
+    let duplicateCount = 0;
     
-    // Import getProductDetails for fetching compliance info
-    const { getProductDetails } = require('../services/scraper');
-    
-    // Process each scraped product
+    // Process each scraped product (batchScraper already includes compliance)
     for (const productData of scrapedProducts) {
       try {
-        // Fetch detailed product info from product page for compliance checking
-        let detailedInfo = {};
-        if (productData.platformUrl) {
-          console.log(`   📋 Fetching details for: ${productData.name.substring(0, 40)}...`);
-          detailedInfo = await getProductDetails(productData.platformUrl) || {};
+        // Generate unique productId
+        const productId = Product.generateProductId(
+          productData.platform, 
+          productData.name, 
+          productData.platformUrl || ''
+        );
+        
+        // Check if already exists
+        const existing = await Product.findOne({ productId });
+        if (existing) {
+          console.log(`   ⏭ Skip duplicate: ${productData.name.substring(0, 30)}...`);
+          duplicateCount++;
+          // Still count existing product's stats
+          totalScore += existing.complianceScore || 0;
+          if (existing.status === 'compliant') compliantCount++;
+          else if (existing.status === 'non-compliant') nonCompliantCount++;
+          else if (existing.status === 'warning') warningCount++;
+          continue;
         }
         
-        // Merge scraped data with detailed info
-        const fullProductData = {
-          ...productData,
-          manufacturer: productData.manufacturer || detailedInfo.manufacturer || '',
-          countryOfOrigin: productData.countryOfOrigin || detailedInfo.countryOfOrigin || '',
-          netQuantity: productData.netQuantity || detailedInfo.netQuantity || '',
-          dateOfManufacture: productData.dateOfManufacture || detailedInfo.dateOfManufacture || '',
-          fssaiLicense: productData.fssaiLicense || detailedInfo.fssaiLicense || '',
-          packerDetails: productData.packerDetails || detailedInfo.packerDetails || '',
-          importerDetails: productData.importerDetails || detailedInfo.importerDetails || '',
-        };
+        // Batch scraper products already have compliance scores
+        // Just run checkCompliance to ensure consistency
+        const complianceResult = checkCompliance(productData);
         
-        // Run compliance check
-        const complianceResult = checkCompliance(fullProductData);
+        // Get existing product for history tracking
+        const existingForHistory = await Product.findOne({ productId });
         
-        // Create product in database
-        const product = await Product.create({
-          ...fullProductData,
-          ...complianceResult,
-          scanId,
-          scannedAt: new Date()
-        });
+        // Upsert product with freshness tracking
+        const updatedProduct = await Product.findOneAndUpdate(
+          { productId },
+          {
+            ...productData,
+            productId,
+            ...complianceResult,
+            scanId,
+            scannedAt: new Date(),
+            lastUpdated: new Date(),
+            scrapedMethod: 'live', // Mark as live-scraped
+            expiresAt: new Date(Date.now() + FRESHNESS_THRESHOLD_DAYS * 24 * 60 * 60 * 1000), // Reset TTL
+            isStale: false
+          },
+          { upsert: true, new: true }
+        );
+        
+        // Track history change
+        try {
+          await ProductHistory.recordChange(existingForHistory, updatedProduct, existingForHistory ? 'updated' : 'created');
+        } catch (histErr) {
+          console.log(`   ⚠ History tracking failed: ${histErr.message}`);
+        }
+        
+        savedCount++;
         
         // Update counts
         totalScore += complianceResult.complianceScore;
@@ -158,26 +408,28 @@ async function processScan(scanId, keyword, platforms, limitPerPlatform) {
         else if (complianceResult.status === 'non-compliant') nonCompliantCount++;
         else if (complianceResult.status === 'warning') warningCount++;
         
-        console.log(`   ✓ ${productData.name.substring(0, 40)} → Score: ${complianceResult.complianceScore} (${complianceResult.status})`);
+        console.log(`   ✓ ${productData.name.substring(0, 40)} → Score: ${complianceResult.complianceScore}% (${complianceResult.status})`);
         
       } catch (err) {
         console.error(`   ✗ Error processing product: ${err.message}`);
       }
     }
     
+    const totalProcessed = savedCount + duplicateCount;
+    
     // Update scan with final stats
     await Scan.findByIdAndUpdate(scanId, {
       status: 'completed',
       completedAt: new Date(),
       productsFound: scrapedProducts.length,
-      productsProcessed: scrapedProducts.length,
+      productsProcessed: totalProcessed,
       compliantCount,
       nonCompliantCount,
       warningCount,
-      averageScore: scrapedProducts.length > 0 ? Math.round(totalScore / scrapedProducts.length) : 0
+      averageScore: totalProcessed > 0 ? Math.round(totalScore / totalProcessed) : 0
     });
     
-    console.log(`✅ Scan ${scanId} completed: ${scrapedProducts.length} products processed`);
+    console.log(`✅ Scan ${scanId} completed: ${savedCount} new, ${duplicateCount} duplicates skipped`);
     
   } catch (error) {
     console.error(`❌ Scan ${scanId} failed:`, error);
@@ -203,9 +455,20 @@ router.get('/scan/:id', optionalAuth, async (req, res) => {
       });
     }
 
+    // If scan is completed, also return the products
+    let products = [];
+    if (scan.status === 'completed' && req.query.includeProducts !== 'false') {
+      products = await Product.find({ scanId: req.params.id })
+        .sort({ scannedAt: -1 })
+        .limit(50);
+    }
+
     res.json({
       success: true,
-      data: scan
+      data: {
+        ...scan.toObject(),
+        products: products
+      }
     });
   } catch (error) {
     console.error('Get scan error:', error);

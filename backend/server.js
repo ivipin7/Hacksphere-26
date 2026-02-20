@@ -46,6 +46,7 @@ app.use('/api/products', require('./routes/products'));
 app.use('/api/analytics', require('./routes/analytics'));
 app.use('/api/ocr', require('./routes/ocr'));
 app.use('/api/scraper', require('./routes/scraper'));
+app.use('/api/history', require('./routes/history'));
 
 // Health check
 app.get('/api/health', (req, res) => {

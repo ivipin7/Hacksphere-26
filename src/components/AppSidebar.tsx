@@ -3,7 +3,7 @@ import { motion } from "framer-motion";
 import {
   LayoutDashboard,
   Search,
-  Radio,
+  History,
   AlertTriangle,
   BarChart3,
   FileText,
@@ -15,7 +15,7 @@ import {
 const navItems = [
   { label: "Dashboard", icon: LayoutDashboard, to: "/" },
   { label: "Keyword Surveillance", icon: Search, to: "/surveillance" },
-  { label: "Live Monitoring", icon: Radio, to: "/live" },
+  { label: "Change History", icon: History, to: "/history" },
   { label: "Violations", icon: AlertTriangle, to: "/violations" },
   { label: "Analytics", icon: BarChart3, to: "/analytics" },
   { label: "Reports", icon: FileText, to: "/reports" },

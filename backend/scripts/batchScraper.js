@@ -19,13 +19,29 @@
 
 const { chromium } = require('playwright');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const dotenv = require('dotenv');
 const path = require('path');
 const https = require('https');
 const http = require('http');
 
+// Late-load ProductHistory to avoid circular dependency
+let ProductHistory = null;
+const getProductHistory = () => {
+  if (!ProductHistory) {
+    ProductHistory = require('../models/ProductHistory');
+  }
+  return ProductHistory;
+};
+
 // Load environment variables
 dotenv.config({ path: path.join(__dirname, '..', '.env') });
+
+// Generate unique product ID
+function generateProductId(platform, name, url = '') {
+  const source = url || `${platform}-${name}`;
+  return crypto.createHash('md5').update(source.toLowerCase()).digest('hex').substring(0, 16);
+}
 
 // Models
 const Product = require('../models/Product');
@@ -793,6 +809,590 @@ async function scrapeBlinkit(query = 'milk', maxItems = 20, pincode = '400001') 
 }
 
 // ============================================================================
+// SWIGGY INSTAMART SCRAPER
+// ============================================================================
+async function scrapeSwiggyInstamart(query = 'packaged snacks', maxItems = 20, pincode = '400001') {
+  console.log(`\n🛵 SWIGGY INSTAMART SCRAPER`);
+  console.log(`   Query: "${query}"`);
+  console.log(`   Pincode: ${pincode}`);
+  console.log('─'.repeat(50));
+  
+  const products = [];
+  let browser = null;
+  
+  try {
+    browser = await chromium.launch({
+      headless: false,  // Visible browser to bypass detection
+      slowMo: 300,
+      args: ['--disable-blink-features=AutomationControlled', '--no-sandbox']
+    });
+    
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      locale: 'en-IN',
+      timezoneId: 'Asia/Kolkata',
+    });
+    
+    const page = await context.newPage();
+    
+    console.log('   → Opening Swiggy Instamart...');
+    await page.goto('https://www.swiggy.com/instamart', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await randomDelay(3000, 5000);
+    
+    // Handle pincode popup
+    try {
+      const pincodeInput = page.locator('input[placeholder*="pincode" i], input[name*="pin" i]').first();
+      if (await pincodeInput.isVisible({ timeout: 15000 })) {
+        await pincodeInput.fill(pincode);
+        await pincodeInput.press('Enter');
+        await randomDelay(5000, 7000);
+        console.log(`   ✓ Pincode set: ${pincode}`);
+      }
+    } catch (e) {
+      console.log('   → No pincode popup detected or already set');
+    }
+    
+    // Search
+    const searchUrl = `https://www.swiggy.com/instamart/search?query=${encodeURIComponent(query)}`;
+    console.log(`   → Searching: ${searchUrl}`);
+    await page.goto(searchUrl, { waitUntil: 'networkidle', timeout: 70000 });
+    await randomDelay(5000, 8000);
+    
+    // Get product cards - try multiple selector strategies
+    let cards = [];
+    const selectors = [
+      '[data-testid*="product"]',
+      'div[class*="ProductCard"]',
+      'div[class*="product-card"]',
+      'div[class*="ItemCard"]',
+      'a[href*="/product/"]',
+      'div[class*="_2cS4e"]',
+      'div[class*="styles_container"]',
+    ];
+    
+    for (const selector of selectors) {
+      try {
+        await page.waitForSelector(selector, { timeout: 5000 });
+        cards = await page.locator(selector).all();
+        if (cards.length > 0) {
+          console.log(`   ✓ Found ${cards.length} items with: ${selector}`);
+          break;
+        }
+      } catch (e) {}
+    }
+    
+    if (cards.length === 0) {
+      console.log('   ✗ No product grid - trying fallback image selector...');
+      cards = await page.locator('img[src*="swiggy"][alt]').all();
+      if (cards.length > 0) {
+        console.log(`   ✓ Fallback found ${cards.length} product images`);
+      }
+    }
+    
+    if (cards.length === 0) {
+      console.log('   ✗ Site blocking or selectors outdated');
+      await browser.close();
+      return [];
+    }
+    
+    console.log(`   → Processing ${Math.min(cards.length, maxItems)} products\n`);
+
+    for (let i = 0; i < Math.min(cards.length, maxItems); i++) {
+      const card = cards[i];
+      
+      try {
+        // Extract from card
+        const name = await card.locator('h3, [class*="name"], div[class*="title"], span[itemprop="name"]').first()
+          .innerText({ timeout: 5000 }).catch(() => 'Unknown');
+        
+        const priceText = await card.locator('[class*="price"], span[itemprop="price"], [data-testid*="price"], .discounted-price').first()
+          .innerText({ timeout: 4000 }).catch(() => '');
+        
+        const mrpText = await card.locator('del, s, span.striked, [class*="mrp"], .strike').first()
+          .innerText({ timeout: 3000 }).catch(() => priceText);
+        
+        const qtyText = await card.locator('[class*="weight"], [class*="qty"], span.unit, [class*="quantity"]').first()
+          .innerText({ timeout: 3000 }).catch(() => '');
+        
+        // Get product link if available
+        const linkElem = card.locator('a[href*="/instamart/product"]').first();
+        let detailUrl = await linkElem.getAttribute('href').catch(() => null);
+        if (detailUrl && !detailUrl.startsWith('http')) {
+          detailUrl = `https://www.swiggy.com${detailUrl}`;
+        }
+        
+        // Get images from card
+        let imageUrls = [];
+        const imgs = await card.locator('img[src*="swiggy"]').all();
+        for (const img of imgs.slice(0, 3)) {
+          const src = await img.getAttribute('src').catch(() => '');
+          if (src) imageUrls.push(src);
+        }
+        
+        let ocrCombined = '';
+        let description = '';
+        
+        // Visit detail page for better OCR if available
+        if (detailUrl) {
+          try {
+            await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+            await randomDelay(3000, 5000);
+            
+            // Get description
+            description = await page.locator('[class*="description"], #product-description').first()
+              .innerText({ timeout: 8000 }).catch(() => '');
+            
+            // Get detail page images
+            const detailImgs = await page.locator('img[src*="swiggy"]').all();
+            for (const dimg of detailImgs.slice(0, 4)) {
+              const dsrc = await dimg.getAttribute('src').catch(() => '');
+              if (dsrc && !imageUrls.includes(dsrc)) {
+                imageUrls.push(dsrc);
+              }
+            }
+            
+            // OCR on images
+            const ocrTexts = [];
+            for (const imgUrl of imageUrls.slice(0, 4)) {
+              const text = await ocrImage(imgUrl);
+              if (text) ocrTexts.push(text);
+            }
+            ocrCombined = ocrTexts.join(' ');
+            
+            // Go back to search
+            await page.goBack();
+            await randomDelay(2000, 3000);
+            
+          } catch (e) {
+            // Continue without detail page
+          }
+        }
+        
+        // Compute compliance
+        const compliance = computeCompliance(ocrCombined, description + ' ' + qtyText, name);
+        
+        const product = {
+          timestamp: new Date().toISOString(),
+          platform: 'Swiggy',
+          query,
+          name: name.trim(),
+          platformUrl: detailUrl || '',
+          price: priceText.trim(),
+          mrp: mrpText.trim(),
+          image: imageUrls[0] || '',
+          imageUrls: imageUrls.slice(0, 5),
+          description: description.substring(0, 1000),
+          ocrText: ocrCombined.substring(0, 2000),
+          pincode,
+          netQuantity: compliance.extractedFields.net_quantity || qtyText.trim(),
+          manufacturer: compliance.extractedFields.manufacturer_name || '',
+          countryOfOrigin: compliance.extractedFields.country_origin || 'India',
+          complianceScore: compliance.complianceScore,
+          status: compliance.status,
+          violations: compliance.violations,
+        };
+        
+        products.push(product);
+        
+        const statusIcon = compliance.status === 'compliant' ? '✅' : 
+                          compliance.status === 'warning' ? '⚠️' : '❌';
+        console.log(`   [${i + 1}] ${statusIcon} Score: ${compliance.complianceScore}% | ${name.substring(0, 45)}...`);
+        
+        await randomDelay(2000, 4000);
+        
+      } catch (err) {
+        console.log(`      ✗ Card ${i + 1} failed: ${err.message.substring(0, 40)}`);
+      }
+    }
+    
+    await browser.close();
+    
+  } catch (error) {
+    console.error('Swiggy Instamart scraper error:', error.message);
+    if (browser) await browser.close();
+  }
+  
+  console.log(`\n   📊 Scraped ${products.length} products from Swiggy Instamart`);
+  return products;
+}
+
+// ============================================================================
+// NYKAA SCRAPER
+// ============================================================================
+async function scrapeNykaa(query = 'face serum', maxItems = 20) {
+  console.log(`\n💄 NYKAA SCRAPER`);
+  console.log(`   Query: "${query}"`);
+  console.log('─'.repeat(50));
+  
+  const products = [];
+  let browser = null;
+  
+  try {
+    browser = await chromium.launch({
+      headless: false,  // Visible browser to bypass detection
+      slowMo: 250,
+      args: ['--disable-blink-features=AutomationControlled', '--no-sandbox']
+    });
+    
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      locale: 'en-IN',
+    });
+    
+    const page = await context.newPage();
+    
+    // Search URL
+    const searchUrl = `https://www.nykaa.com/search/result/?q=${encodeURIComponent(query)}&root=nav`;
+    console.log(`   → Nykaa search: ${searchUrl}`);
+    await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await randomDelay(4000, 6000);
+    
+    // Get product cards - try multiple selector strategies
+    let cards = [];
+    const selectors = [
+      '[data-at*="product-card"]',
+      '.product-card',
+      '.product-listing .product',
+      'div[class*="ProductCard"]',
+      'a[href*="/p/"]',
+      'div[class*="css-"]',
+    ];
+    
+    for (const selector of selectors) {
+      try {
+        await page.waitForSelector(selector, { timeout: 5000 });
+        cards = await page.locator(selector).all();
+        if (cards.length > 0) {
+          console.log(`   ✓ Found ${cards.length} items with: ${selector}`);
+          break;
+        }
+      } catch (e) {}
+    }
+    
+    if (cards.length === 0) {
+      console.log('   ✗ No products found - trying fallback...');
+      cards = await page.locator('img[src*="nykaa"][alt]').all();
+      if (cards.length > 0) {
+        console.log(`   ✓ Fallback found ${cards.length} product images`);
+      }
+    }
+    
+    if (cards.length === 0) {
+      console.log('   ✗ Site blocking or selectors outdated');
+      await browser.close();
+      return [];
+    }
+    
+    console.log(`   → Processing ${Math.min(cards.length, maxItems)} products\n`);
+
+    for (let i = 0; i < Math.min(cards.length, maxItems); i++) {
+      const card = cards[i];
+      
+      try {
+        // Extract from card
+        const name = await card.locator('h2, [class*="name"], .product-name').first()
+          .innerText({ timeout: 5000 }).catch(() => 'Unknown');
+        
+        const priceText = await card.locator('[class*="price"], .discounted-price, [data-at*="price"]').first()
+          .innerText({ timeout: 4000 }).catch(() => '');
+        
+        const mrpText = await card.locator('del, .strike, [class*="mrp"]').first()
+          .innerText({ timeout: 3000 }).catch(() => priceText);
+        
+        // Get product link
+        const linkElem = card.locator('a[href*="/product/"], a[href*="/p/"]').first();
+        let detailUrl = await linkElem.getAttribute('href').catch(() => null);
+        if (detailUrl && !detailUrl.startsWith('http')) {
+          detailUrl = `https://www.nykaa.com${detailUrl}`;
+        }
+        
+        // Get images - try to get higher resolution
+        let imageUrls = [];
+        const imgs = await card.locator('img[src*="nykaa"]').all();
+        for (const img of imgs.slice(0, 3)) {
+          let src = await img.getAttribute('src').catch(() => '');
+          if (src) {
+            // Try to get higher resolution image
+            src = src.replace(/tr:w-\d+,/, 'tr:w-1500,');
+            imageUrls.push(src);
+          }
+        }
+        
+        let ocrCombined = '';
+        let description = '';
+        
+        // Visit detail page for better OCR
+        if (detailUrl) {
+          try {
+            await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 50000 });
+            await randomDelay(3000, 5000);
+            
+            // Get description
+            description = await page.locator('#productDescription, .description, [class*="pdp-description"]').first()
+              .innerText({ timeout: 8000 }).catch(() => '');
+            
+            // Get detail page images
+            const detailImgs = await page.locator('img[src*="nykaa"]').all();
+            for (const dimg of detailImgs.slice(0, 5)) {
+              let dsrc = await dimg.getAttribute('src').catch(() => '');
+              if (dsrc) {
+                dsrc = dsrc.replace(/tr:w-\d+/, 'tr:w-1500');
+                if (!imageUrls.includes(dsrc)) {
+                  imageUrls.push(dsrc);
+                }
+              }
+            }
+            
+            // Deduplicate image URLs
+            imageUrls = [...new Set(imageUrls)];
+            
+            // OCR on images
+            const ocrTexts = [];
+            for (const imgUrl of imageUrls.slice(0, 4)) {
+              const text = await ocrImage(imgUrl);
+              if (text) ocrTexts.push(text);
+            }
+            ocrCombined = ocrTexts.join(' ');
+            
+            // Go back to search
+            await page.goBack();
+            await randomDelay(2000, 3000);
+            
+          } catch (e) {
+            // Continue without detail page
+          }
+        }
+        
+        // Compute compliance
+        const compliance = computeCompliance(ocrCombined, description, name);
+        
+        const product = {
+          timestamp: new Date().toISOString(),
+          platform: 'Nykaa',
+          query,
+          name: name.trim(),
+          platformUrl: detailUrl || '',
+          price: priceText.trim(),
+          mrp: mrpText.trim(),
+          image: imageUrls[0] || '',
+          imageUrls: imageUrls.slice(0, 6),
+          description: description.substring(0, 1000),
+          ocrText: ocrCombined.substring(0, 2000),
+          netQuantity: compliance.extractedFields.net_quantity || '',
+          manufacturer: compliance.extractedFields.manufacturer_name || '',
+          countryOfOrigin: compliance.extractedFields.country_origin || 'India',
+          complianceScore: compliance.complianceScore,
+          status: compliance.status,
+          violations: compliance.violations,
+        };
+        
+        products.push(product);
+        
+        const statusIcon = compliance.status === 'compliant' ? '✅' : 
+                          compliance.status === 'warning' ? '⚠️' : '❌';
+        console.log(`   [${i + 1}] ${statusIcon} Score: ${compliance.complianceScore}% | ${name.substring(0, 45)}...`);
+        
+        await randomDelay(3000, 5000);
+        
+      } catch (err) {
+        console.log(`      ✗ Card ${i + 1} failed: ${err.message.substring(0, 40)}`);
+      }
+    }
+    
+    await browser.close();
+    
+  } catch (error) {
+    console.error('Nykaa scraper error:', error.message);
+    if (browser) await browser.close();
+  }
+  
+  console.log(`\n   📊 Scraped ${products.length} products from Nykaa`);
+  return products;
+}
+
+// ============================================================================
+// SCRAPER #7: Zepto (Requires Pincode)
+// ============================================================================
+async function scrapeZepto(query = 'amul milk', maxItems = 20, pincode = '110001') {
+  console.log(`\n🟣 SCRAPING ZEPTO (Pincode: ${pincode})`);
+  console.log('─'.repeat(50));
+  console.log(`   Query: "${query}" | Max: ${maxItems}`);
+  
+  const products = [];
+  let browser = null;
+  
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-setuid-sandbox']
+    });
+    
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 960 },
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      locale: 'en-IN',
+      timezoneId: 'Asia/Kolkata',
+    });
+    
+    const page = await context.newPage();
+    
+    // Open Zepto
+    console.log('   → Opening Zepto...');
+    await page.goto('https://www.zeptonow.com/', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await randomDelay(2500, 5000);
+    
+    // Handle pincode popup
+    try {
+      const pincodeInput = page.locator('input[placeholder*="pin"][type="text"], input[name="pincode"]').first();
+      await pincodeInput.waitFor({ timeout: 12000 });
+      await pincodeInput.fill(pincode);
+      await pincodeInput.press('Enter');
+      await randomDelay(4000, 7000);
+      console.log(`   ✓ Pincode set: ${pincode}`);
+    } catch (e) {
+      console.log('   ⚠ Pincode popup not found (may already be set)');
+    }
+    
+    // Search
+    const searchUrl = `https://www.zeptonow.com/search?query=${encodeURIComponent(query)}`;
+    console.log(`   → Searching: ${searchUrl}`);
+    await page.goto(searchUrl, { waitUntil: 'networkidle', timeout: 60000 });
+    await randomDelay(5000, 9000);
+    
+    // Wait for product cards
+    try {
+      await page.waitForSelector('[data-testid="product-card"], div[class*="ProductCard"], .product-item', { timeout: 25000 });
+    } catch (e) {
+      console.log('   ✗ No products found or page blocked');
+      await browser.close();
+      return products;
+    }
+    
+    // Get all product cards
+    const cards = await page.locator('[data-testid="product-card"], div[class*="ProductCard"], .product-item').all();
+    console.log(`   → Found ${cards.length} product cards\n`);
+    
+    // Process each card
+    for (let i = 0; i < Math.min(cards.length, maxItems); i++) {
+      try {
+        const card = cards[i];
+        
+        // Get basic details from card
+        const name = await card.locator('[data-testid="product-name"], h3, [class*="title"], .name').innerText({ timeout: 8000 }).catch(() => query);
+        const priceText = await card.locator('[data-testid="product-price"], [class*="price"], .discounted-price').innerText({ timeout: 6000 }).catch(() => 'N/A');
+        const mrpText = await card.locator('del, s, [class*="mrp"], .strike').innerText({ timeout: 5000 }).catch(() => priceText);
+        const netQuantity = await card.locator('[class*="unit"], [class*="weight"], [data-testid="quantity"]').innerText({ timeout: 5000 }).catch(() => '');
+        
+        // Get product link
+        let detailUrl = '';
+        try {
+          const link = card.locator('a[href*="/product/"], a[href*="/pn/"]').first();
+          const href = await link.getAttribute('href').catch(() => '');
+          if (href) {
+            detailUrl = href.startsWith('http') ? href : `https://www.zeptonow.com${href}`;
+          }
+        } catch (e) {}
+        
+        // Get images from card
+        let imageUrls = [];
+        const imgs = await card.locator('img').all();
+        for (const img of imgs.slice(0, 4)) {
+          const src = await img.getAttribute('src').catch(() => '');
+          if (src && src.includes('zeptonow')) {
+            imageUrls.push(src);
+          }
+        }
+        
+        let ocrCombined = '';
+        let description = '';
+        
+        // Visit detail page for better data
+        if (detailUrl) {
+          try {
+            await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+            await randomDelay(3000, 6000);
+            
+            // Get description
+            description = await page.locator('[class*="description"], .product-details, [data-testid="description"]').first()
+              .innerText({ timeout: 10000 }).catch(() => '');
+            
+            // Get detail page images
+            const detailImgs = await page.locator('img[src*="zeptonow"][alt*="product"], img[alt*="Product"]').all();
+            for (const dimg of detailImgs.slice(0, 5)) {
+              const dsrc = await dimg.getAttribute('src').catch(() => '');
+              if (dsrc && !imageUrls.includes(dsrc)) {
+                imageUrls.push(dsrc);
+              }
+            }
+            
+            // OCR on images
+            const ocrTexts = [];
+            for (const imgUrl of imageUrls.slice(0, 4)) {
+              const text = await ocrImage(imgUrl);
+              if (text) ocrTexts.push(text);
+            }
+            ocrCombined = ocrTexts.join(' ');
+            
+            // Go back to search
+            await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30000 });
+            await randomDelay(2000, 3000);
+            
+          } catch (e) {
+            console.log(`      ⚠ Detail page failed: ${e.message.substring(0, 40)}`);
+          }
+        }
+        
+        // Compute compliance
+        const compliance = computeCompliance(ocrCombined, description, name);
+        
+        const product = {
+          timestamp: new Date().toISOString(),
+          platform: 'Zepto',
+          query,
+          name: name.trim(),
+          platformUrl: detailUrl || '',
+          price: priceText.trim(),
+          mrp: mrpText.trim(),
+          image: imageUrls[0] || '',
+          imageUrls: imageUrls.slice(0, 6),
+          description: description.substring(0, 1000),
+          ocrText: ocrCombined.substring(0, 2000),
+          netQuantity: netQuantity.trim() || compliance.extractedFields.net_quantity || '',
+          manufacturer: compliance.extractedFields.manufacturer_name || '',
+          countryOfOrigin: compliance.extractedFields.country_origin || 'India',
+          complianceScore: compliance.complianceScore,
+          status: compliance.status,
+          violations: compliance.violations,
+          pincode: pincode,
+        };
+        
+        products.push(product);
+        
+        const statusIcon = compliance.status === 'compliant' ? '✅' : 
+                          compliance.status === 'warning' ? '⚠️' : '❌';
+        console.log(`   [${i + 1}] ${statusIcon} Score: ${compliance.complianceScore}% | ${name.substring(0, 45)}...`);
+        
+        await randomDelay(3000, 5000);
+        
+      } catch (err) {
+        console.log(`      ✗ Card ${i + 1} failed: ${err.message.substring(0, 40)}`);
+      }
+    }
+    
+    await browser.close();
+    
+  } catch (error) {
+    console.error('Zepto scraper error:', error.message);
+    if (browser) await browser.close();
+  }
+  
+  console.log(`\n   📊 Scraped ${products.length} products from Zepto`);
+  return products;
+}
+
+// ============================================================================
 // SAVE TO MONGODB
 // ============================================================================
 async function saveToMongoDB(products, scanId = null) {
@@ -800,6 +1400,7 @@ async function saveToMongoDB(products, scanId = null) {
   console.log('─'.repeat(50));
   
   let saved = 0;
+  let skipped = 0;
   let compliant = 0;
   let nonCompliant = 0;
   let warning = 0;
@@ -807,20 +1408,44 @@ async function saveToMongoDB(products, scanId = null) {
   
   for (const productData of products) {
     try {
+      // Generate unique productId
+      const productId = generateProductId(
+        productData.platform, 
+        productData.name, 
+        productData.platformUrl
+      );
+      
+      // Check if already exists
+      const existing = await Product.findOne({ productId });
+      if (existing) {
+        skipped++;
+        continue;
+      }
+      
       // Use compliance engine for consistent scoring
       const complianceResult = checkCompliance(productData);
       
-      // Upsert to avoid duplicates
-      await Product.findOneAndUpdate(
-        { platformUrl: productData.platformUrl, name: productData.name },
+      // Upsert with productId to avoid duplicates
+      const updatedProduct = await Product.findOneAndUpdate(
+        { productId },
         {
           ...productData,
+          productId,
           ...complianceResult,
           scanId,
           scannedAt: new Date(),
+          lastUpdated: new Date(),
         },
         { upsert: true, new: true }
       );
+      
+      // Track history
+      try {
+        const History = getProductHistory();
+        await History.recordChange(existing, updatedProduct, existing ? 'updated' : 'created');
+      } catch (histErr) {
+        // Silent fail for history
+      }
       
       saved++;
       totalScore += complianceResult.complianceScore;
@@ -834,13 +1459,12 @@ async function saveToMongoDB(products, scanId = null) {
     }
   }
   
-  console.log(`   Saved: ${saved} products`);
-  console.log(`   ✅ Compliant: ${compliant}`);
-  console.log(`   ⚠️ Warning: ${warning}`);
-  console.log(`   ❌ Non-Compliant: ${nonCompliant}`);
+  console.log(`   ✅ Saved: ${saved} new products`);
+  console.log(`   ⏭ Skipped: ${skipped} duplicates`);
+  console.log(`   📊 Compliant: ${compliant} | Warning: ${warning} | Non-Compliant: ${nonCompliant}`);
   console.log(`   📈 Average Score: ${saved > 0 ? Math.round(totalScore / saved) : 0}%`);
   
-  return { saved, compliant, warning, nonCompliant, avgScore: saved > 0 ? Math.round(totalScore / saved) : 0 };
+  return { saved, skipped, compliant, warning, nonCompliant, avgScore: saved > 0 ? Math.round(totalScore / saved) : 0 };
 }
 
 // ============================================================================
@@ -881,12 +1505,13 @@ async function main() {
   const platformMap = {
     'amazon': 'Amazon', 'flipkart': 'Flipkart',
     'bigbasket': 'BigBasket', 'blinkit': 'Blinkit',
+    'swiggy': 'Swiggy', 'nykaa': 'Nykaa', 'zepto': 'Zepto',
   };
   
   // Create scan record
   const scan = await Scan.create({
     keyword: search,
-    platforms: platform === 'all' ? ['Amazon', 'Flipkart', 'BigBasket', 'Blinkit'] : [platformMap[platform] || 'Other'],
+    platforms: platform === 'all' ? ['Amazon', 'Flipkart', 'BigBasket', 'Blinkit', 'Swiggy', 'Nykaa', 'Zepto'] : [platformMap[platform] || 'Other'],
     status: 'running',
     startedAt: new Date(),
   });
@@ -921,6 +1546,21 @@ async function main() {
     
     if (platform === 'blinkit' || platform === 'all') {
       const products = await scrapeBlinkit(search, limit, pincode);
+      allProducts.push(...products);
+    }
+    
+    if (platform === 'swiggy' || platform === 'all') {
+      const products = await scrapeSwiggyInstamart(search, limit, pincode);
+      allProducts.push(...products);
+    }
+    
+    if (platform === 'nykaa' || platform === 'all') {
+      const products = await scrapeNykaa(search, limit);
+      allProducts.push(...products);
+    }
+    
+    if (platform === 'zepto' || platform === 'all') {
+      const products = await scrapeZepto(search, limit, pincode);
       allProducts.push(...products);
     }
   }
@@ -975,6 +1615,9 @@ module.exports = {
   scrapeFlipkart,
   scrapeBigBasket,
   scrapeBlinkit,
+  scrapeSwiggyInstamart,
+  scrapeNykaa,
+  scrapeZepto,
   saveToMongoDB,
   computeCompliance,
   extractFieldsFromText,

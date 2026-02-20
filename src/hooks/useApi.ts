@@ -4,9 +4,12 @@ import {
   analyticsApi, 
   scraperApi, 
   authApi,
+  historyApi,
   Product, 
   AnalyticsSummary,
-  Scan 
+  Scan,
+  ProductHistoryEntry,
+  HistoryStats
 } from '@/lib/api';
 
 // Products hooks
@@ -156,5 +159,35 @@ export function useCurrentUser() {
     queryFn: () => authApi.getMe(),
     enabled: authApi.isAuthenticated(),
     retry: false,
+  });
+}
+
+// History hooks
+export function useRecentHistory(params?: { limit?: number; platform?: string; changeType?: string; days?: number }) {
+  return useQuery({
+    queryKey: ['history', 'recent', params],
+    queryFn: () => historyApi.getRecent(params),
+  });
+}
+
+export function useHistoryStats(days = 7) {
+  return useQuery({
+    queryKey: ['history', 'stats', days],
+    queryFn: () => historyApi.getStats(days),
+  });
+}
+
+export function useProductHistory(productId: string, limit = 50) {
+  return useQuery({
+    queryKey: ['history', 'product', productId, limit],
+    queryFn: () => historyApi.getProductHistory(productId, limit),
+    enabled: !!productId,
+  });
+}
+
+export function useHistoryTimeline(days = 7) {
+  return useQuery({
+    queryKey: ['history', 'timeline', days],
+    queryFn: () => historyApi.getTimeline(days),
   });
 }

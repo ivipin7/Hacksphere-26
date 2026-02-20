@@ -28,9 +28,10 @@ async function fetchWithAuth(url: string, options: RequestInit = {}) {
 // Types matching backend responses
 export interface Product {
   _id: string;
+  productId?: string;  // Unique hash ID for deduplication
   name: string;
   image: string;
-  platform: 'Amazon' | 'Flipkart' | 'Zepto' | 'Meesho' | 'Other';
+  platform: 'Amazon' | 'Flipkart' | 'Zepto' | 'BigBasket' | 'Blinkit' | 'Meesho' | 'Swiggy' | 'Nykaa' | 'Other';
   platformUrl?: string;
   price: string;
   complianceScore: number;
@@ -42,6 +43,9 @@ export interface Product {
   dateOfManufacture: string;
   expiryDate?: string;
   fssaiLicense?: string;
+  customerCare?: string;
+  packerDetails?: string;
+  importerDetails?: string;
   violations: Array<{
     field: string;
     description: string;
@@ -72,6 +76,8 @@ export interface Scan {
   averageScore: number;
   startedAt: string;
   completedAt?: string;
+  errorMessage?: string;
+  products?: Product[];
 }
 
 export interface AnalyticsSummary {
@@ -294,4 +300,86 @@ export const ocrApi = {
 export const healthCheck = async () => {
   const result = await fetchWithAuth('/health');
   return result as { status: string; timestamp: string };
+};
+
+// History API
+export interface ProductHistoryEntry {
+  _id: string;
+  productId: string;
+  productName: string;
+  platform: string;
+  changeType: 'created' | 'updated' | 'price_change' | 'compliance_change' | 'field_update';
+  changedFields: Array<{
+    field: string;
+    oldValue: any;
+    newValue: any;
+  }>;
+  oldComplianceScore: number | null;
+  newComplianceScore: number | null;
+  oldPrice: string;
+  newPrice: string;
+  oldStatus: string;
+  newStatus: string;
+  summary: string;
+  detectedAt: string;
+  createdAt: string;
+}
+
+export interface HistoryStats {
+  byType: Record<string, number>;
+  daily: Array<{ _id: string; count: number }>;
+  total: number;
+}
+
+export const historyApi = {
+  getRecent: async (params?: { limit?: number; platform?: string; changeType?: string; days?: number }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.platform) searchParams.set('platform', params.platform);
+    if (params?.changeType) searchParams.set('changeType', params.changeType);
+    if (params?.days) searchParams.set('days', String(params.days));
+    const query = searchParams.toString();
+    const result = await fetchWithAuth(`/history${query ? `?${query}` : ''}`);
+    return result.data as ProductHistoryEntry[];
+  },
+
+  getStats: async (days = 7) => {
+    const result = await fetchWithAuth(`/history/stats?days=${days}`);
+    return result.data as HistoryStats;
+  },
+
+  getProductHistory: async (productId: string, limit = 50) => {
+    const result = await fetchWithAuth(`/history/product/${productId}?limit=${limit}`);
+    return result as { product: Product | null; count: number; data: ProductHistoryEntry[] };
+  },
+
+  getTimeline: async (days = 7) => {
+    const result = await fetchWithAuth(`/history/timeline?days=${days}`);
+    return result.data as Array<{
+      _id: string;
+      types: Array<{ type: string; count: number; samples: any[] }>;
+      totalChanges: number;
+    }>;
+  },
+
+  exportCsv: async (days = 30) => {
+    try {
+      const response = await fetch(`${API_BASE}/history/export?days=${days}&format=csv`);
+      if (!response.ok) throw new Error('Export failed');
+      
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `product-history-${new Date().toISOString().split('T')[0]}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    } catch (error) {
+      console.error('Export error:', error);
+      // Fallback to window.open
+      window.open(`${API_BASE}/history/export?days=${days}&format=csv`, '_blank');
+    }
+  },
 };
